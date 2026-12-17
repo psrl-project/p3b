@@ -6,16 +6,16 @@ import asyncio
 import socket
 
 import pytest
-from sandboxd._pb import sandbox_pb2 as pb
-from sandboxd._pb import sandbox_pb2_grpc as pb_grpc
-from sandboxd.client import ERROR_TRAILER_KEY, SandboxClient
-from sandboxd.errors import (
+from p3b._pb import sandbox_pb2 as pb
+from p3b._pb import sandbox_pb2_grpc as pb_grpc
+from p3b.client import ERROR_TRAILER_KEY, SandboxClient
+from p3b.errors import (
     SandboxCommandTimeout,
     SandboxPathNotFound,
     SandboxSessionLost,
     SandboxTransportError,
 )
-from sandboxd.types import AgentEndpoint, SandboxHandle
+from p3b.types import AgentEndpoint, SandboxHandle
 
 import grpc
 
@@ -147,7 +147,7 @@ def test_silent_service_is_a_transport_fault():
         servicer.exec_mode = "hang"
         server, addr = await _start_fake_grpc(servicer)
         try:
-            import sandboxd.client as client_mod
+            import p3b.client as client_mod
 
             orig_grace = client_mod.EXEC_REPLY_GRACE_S
             client_mod.EXEC_REPLY_GRACE_S = 0.05

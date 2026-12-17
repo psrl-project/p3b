@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from sandboxd import Resources, SandboxClient, SandboxSpec, Source
+from p3b import Resources, SandboxClient, SandboxSpec, Source
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PSRL_RUN_CLUSTER_INTEGRATION") != "1",

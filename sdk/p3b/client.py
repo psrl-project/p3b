@@ -12,9 +12,9 @@ from types import TracebackType
 from typing import Any
 
 import grpc
-from sandboxd._pb import sandbox_pb2 as pb
-from sandboxd._pb import sandbox_pb2_grpc as pb_grpc
-from sandboxd.errors import (
+from p3b._pb import sandbox_pb2 as pb
+from p3b._pb import sandbox_pb2_grpc as pb_grpc
+from p3b.errors import (
     SandboxCapabilityError,
     SandboxCapacityTimeout,
     SandboxCommandTimeout,
@@ -24,7 +24,7 @@ from sandboxd.errors import (
     SandboxSessionLost,
     SandboxTransportError,
 )
-from sandboxd.types import (
+from p3b.types import (
     AgentEndpoint,
     Capabilities,
     ClassQuota,
@@ -218,7 +218,7 @@ class Sandbox:
 
 def _default_agent_factory() -> Callable[[AgentEndpoint], Any]:
     """Build direct HTTP execd runners for agent-backed sandboxes."""
-    from sandboxd.execd import execd_agent_factory
+    from p3b.execd import execd_agent_factory
 
     return execd_agent_factory()
 

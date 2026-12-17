@@ -9,6 +9,7 @@ DESTDIR  ?=
 BINDIR    = $(DESTDIR)$(PREFIX)/bin
 
 BINARY        = bin/sandboxd
+SDK_PB_DIR    = sdk/p3b/_pb
 CONFIG       ?= example_control.json
 NODE_CONFIG  ?= example_node.json
 CLUSTER_NODES ?= example_node.json example_node_b.json
@@ -36,7 +37,7 @@ help:
 	@echo ""
 	@echo "Python SDK:"
 	@echo "  sdk-install    pip install -e sdk"
-	@echo "  sdk-check      verify sandboxd Python SDK imports"
+	@echo "  sdk-check      verify the p3b Python SDK installation"
 	@echo ""
 	@echo "Verification:"
 	@echo "  test           run unit tests (no Docker daemon required)"
@@ -51,10 +52,10 @@ proto:
 		--go-grpc_out=api/v1 --go-grpc_opt=paths=source_relative \
 		api/proto/v1/sandbox.proto
 	$(PYTHON) -m grpc_tools.protoc -I api/proto/v1 \
-		--python_out=sdk/sandboxd/_pb \
-		--grpc_python_out=sdk/sandboxd/_pb \
+		--python_out=$(SDK_PB_DIR) \
+		--grpc_python_out=$(SDK_PB_DIR) \
 		api/proto/v1/sandbox.proto
-	$(PYTHON) -c 'for p in ("sdk/sandboxd/_pb/sandbox_pb2.py","sdk/sandboxd/_pb/sandbox_pb2_grpc.py"): s=open(p).read().replace("import sandbox_pb2 as sandbox__pb2","from . import sandbox_pb2 as sandbox__pb2"); open(p,"w").write("# ruff: noqa\n# fmt: off\n"+s)'
+	$(PYTHON) -c 'for p in ("$(SDK_PB_DIR)/sandbox_pb2.py","$(SDK_PB_DIR)/sandbox_pb2_grpc.py"): s=open(p).read().replace("import sandbox_pb2 as sandbox__pb2","from . import sandbox_pb2 as sandbox__pb2"); open(p,"w").write("# ruff: noqa\n# fmt: off\n"+s)'
 
 build:
 	$(GO) build -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/sandboxd
@@ -84,7 +85,7 @@ sdk-install:
 	$(PIP) install --no-build-isolation -e sdk
 
 sdk-check:
-	$(PYTHON) -c "import sandboxd; from sandboxd import SandboxClient; print('sandboxd SDK ok')"
+	$(PYTHON) -c "from importlib.metadata import version; from p3b import SandboxClient; SandboxClient(); print('p3b', version('p3b'))"
 
 test:
 	$(GO) test ./...
