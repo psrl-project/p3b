@@ -1,11 +1,7 @@
-"""Python SDK for the sandboxd service.
+"""Python SDK for the P3B sandbox service."""
 
-The full public surface: SandboxClient, Sandbox, all types, and all errors.
-No imports from PSRL — this package is self-contained.
-"""
-
-from sandboxd.client import Sandbox, SandboxClient
-from sandboxd.errors import (
+from p3b.client import Sandbox, SandboxClient
+from p3b.errors import (
     SandboxCapabilityError,
     SandboxCapacityTimeout,
     SandboxCommandTimeout,
@@ -16,7 +12,8 @@ from sandboxd.errors import (
     SandboxSetupError,
     SandboxTransportError,
 )
-from sandboxd.types import (
+from p3b.session import open_sandbox
+from p3b.types import (
     AgentEndpoint,
     Capabilities,
     ClassQuota,
@@ -69,4 +66,5 @@ __all__ = [
     "SnapshotKind",
     "SnapshotRef",
     "Source",
+    "open_sandbox",
 ]

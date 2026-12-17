@@ -32,7 +32,7 @@ p3b/
 │   ├── quota/                   # Fair-share class quota ledger
 │   ├── timing/                  # Derived heartbeat, TTL, and sweep timing contract
 │   └── transport/               # Tuned HTTP/2 gRPC servers & multiplexed node clients
-└── sdk/sandboxd/                # Async grpc.aio Python SDK
+└── sdk/p3b/                     # Async grpc.aio Python SDK
 ```
 
 ## Quick Start
@@ -43,7 +43,26 @@ p3b/
 cd p3b
 make build
 make sdk-install
+make sdk-check
 ```
+
+Use `open_sandbox` for one execution. Concurrent contexts on the same event
+loop and endpoint share a connection and owner heartbeat. Each context
+releases its own sandbox. The last one closes the connection.
+
+```python
+from p3b import SandboxSpec, Source, open_sandbox
+
+
+async def run_task(endpoint: str, image: str):
+    spec = SandboxSpec(source=Source.image(image))
+    async with open_sandbox(spec, endpoint=endpoint) as sandbox:
+        return await sandbox.exec("pwd", timeout_s=30)
+```
+
+The SDK sets `metadata["owner_id"]` for managed sandboxes. Use
+`SandboxClient` directly for explicit ownership, bulk operations or fleet
+queries. When using an explicit owner, renew it on the service cadence.
 
 ### Run
 

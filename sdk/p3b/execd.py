@@ -14,8 +14,8 @@ something else supplies its own factory.
 
 Usage:
 
-    from sandboxd import SandboxClient
-    from sandboxd.execd import execd_agent_factory
+    from p3b import SandboxClient
+    from p3b.execd import execd_agent_factory
 
     client = SandboxClient(endpoint, agent_factory=execd_agent_factory())
 
