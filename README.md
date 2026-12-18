@@ -46,23 +46,37 @@ make sdk-install
 make sdk-check
 ```
 
-Use `open_sandbox` for one execution. Concurrent contexts on the same event
-loop and endpoint share a connection and owner heartbeat. Each context
-releases its own sandbox. The last one closes the connection.
+Create one `SandboxHandle` per execution. The last consumer must call
+`terminate()`. Concurrent handles on one event loop
+and endpoint share a connection and owner heartbeat. Each handle releases
+its own sandbox. The last one closes the connection.
 
 ```python
-from p3b import SandboxSpec, Source, open_sandbox
+from p3b import SandboxHandle, SandboxSpec, Source
 
 
 async def run_task(endpoint: str, image: str):
     spec = SandboxSpec(source=Source.image(image))
-    async with open_sandbox(spec, endpoint=endpoint) as sandbox:
-        return await sandbox.exec("pwd", timeout_s=30)
+    handle = await SandboxHandle.create(spec, endpoint=endpoint)
+    try:
+        return await handle.exec("pwd", timeout_s=30)
+    finally:
+        await handle.terminate()
 ```
 
-The SDK sets `metadata["owner_id"]` for managed sandboxes. Use
-`SandboxClient` directly for explicit ownership, bulk operations or fleet
-queries. When using an explicit owner, renew it on the service cadence.
+`SandboxHandle.create` sets `metadata["owner_id"]` on a copy of the request.
+Repeated `terminate()` calls wait for the same release. A `SandboxRef` only
+identifies a sandbox and carries no connection or lease.
+
+For a handoff, send the handle only to a trusted worker that can reach the
+service and data plane. It can contain agent credentials. Clients and
+heartbeat tasks stay local. The receiver should call `await handle.status()`
+before acknowledging or queueing the request so its local connection renews
+the lease. The sender can then drop its copy without terminating the sandbox.
+
+Use `SandboxClient` directly for explicit ownership, bulk operations or fleet
+queries. Renew an explicit owner on the service cadence. Terminate each
+handle before calling `await client.close()` on the client you created.
 
 ### Run
 

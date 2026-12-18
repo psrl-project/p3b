@@ -14,14 +14,11 @@ class SandboxError(RuntimeError):
 
 
 class SandboxCapacityTimeout(SandboxError):
-    """Admission did not grant a sandbox.
+    """Indicate whether the same request can be retried when capacity becomes available."""
 
-    Two shapes, both capacity faults rather than task failures. A request that
-    fits its class but had to wait is a `capacity_timeout`; one the class can
-    never hold is refused outright as `cannot_admit`. Either way no sandbox
-    existed, so no episode ran, and the caller classifies it apart from a
-    cancelled or failed episode rather than as a failing harness.
-    """
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class SandboxCapabilityError(SandboxError):

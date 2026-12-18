@@ -1,6 +1,6 @@
 """Python SDK for the P3B sandbox service."""
 
-from p3b.client import Sandbox, SandboxClient
+from p3b.client import SandboxClient, SandboxHandle
 from p3b.errors import (
     SandboxCapabilityError,
     SandboxCapacityTimeout,
@@ -12,7 +12,6 @@ from p3b.errors import (
     SandboxSetupError,
     SandboxTransportError,
 )
-from p3b.session import open_sandbox
 from p3b.types import (
     AgentEndpoint,
     Capabilities,
@@ -27,7 +26,7 @@ from p3b.types import (
     QuotaReport,
     Resources,
     ResumeLevel,
-    SandboxHandle,
+    SandboxRef,
     SandboxSpec,
     SandboxStatus,
     SnapshotKind,
@@ -49,7 +48,6 @@ __all__ = [
     "QuotaReport",
     "Resources",
     "ResumeLevel",
-    "Sandbox",
     "SandboxCapabilityError",
     "SandboxCapacityTimeout",
     "SandboxClient",
@@ -58,6 +56,7 @@ __all__ = [
     "SandboxHandle",
     "SandboxOomError",
     "SandboxPathNotFound",
+    "SandboxRef",
     "SandboxSessionLost",
     "SandboxSetupError",
     "SandboxSpec",
@@ -66,5 +65,4 @@ __all__ = [
     "SnapshotKind",
     "SnapshotRef",
     "Source",
-    "open_sandbox",
 ]

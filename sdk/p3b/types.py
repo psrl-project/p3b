@@ -259,7 +259,7 @@ class AgentEndpoint:
 
 
 @dataclass(frozen=True)
-class SandboxHandle:
+class SandboxRef:
     """A stable reference to one sandbox."""
 
     backend: str

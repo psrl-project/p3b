@@ -1,33 +1,57 @@
-"""Share a live P3B owner across concurrent sandbox contexts."""
+"""Share a client and owner heartbeat across live sandbox handles."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import math
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import replace
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypeAlias
 from uuid import uuid4
 
-from p3b.client import DEFAULT_ENDPOINT, Sandbox, SandboxClient
 from p3b.errors import SandboxError
-from p3b.types import SandboxSpec
+
+if TYPE_CHECKING:
+    from p3b.client import SandboxClient
 
 logger = logging.getLogger(__name__)
+
+_Key: TypeAlias = tuple[asyncio.AbstractEventLoop, str, str | None]
 
 
 class _Connection:
     """Keep a single owner alive through admission, execution and release."""
 
-    def __init__(self, endpoint: str) -> None:
-        self.client = SandboxClient(endpoint)
-        self.owner = uuid4().hex
+    def __init__(self, key: _Key, client: SandboxClient) -> None:
+        self._key = key
+        self.client = client
+        self.owner = key[2] or uuid4().hex
         self.users = 0
         self._timing = asyncio.create_task(self.client.contract())
         self._heartbeat: asyncio.Task[None] | None = None
 
+    @classmethod
+    def acquire(
+        cls,
+        endpoint: str,
+        connect: Callable[[str], SandboxClient],
+        owner: str | None = None,
+    ) -> _Connection:
+        """Count pending admissions and reconnect transferred handles with their original owner."""
+        loop = asyncio.get_running_loop()
+        key = (loop, endpoint, None)
+        connection = _connections.get(key)
+        if owner is not None and (connection is None or connection.owner != owner):
+            key = (loop, endpoint, owner)
+            connection = _connections.get(key)
+        if connection is None:
+            connection = _connections[key] = cls(key, connect(endpoint))
+        connection.users += 1
+        return connection
+
     async def start(self) -> None:
+        if self._heartbeat is not None:
+            return
         # One cancelled admission must not cancel discovery for the others.
         timing = await asyncio.shield(self._timing)
         if self._heartbeat is None:
@@ -46,10 +70,26 @@ class _Connection:
             next_beat = loop.time() + interval
             try:
                 await asyncio.wait_for(self.client.renew_owner(self.owner), timeout=timeout)
-            except Exception as exc:
+            except (SandboxError, asyncio.TimeoutError) as exc:
                 logger.warning(f"P3B owner heartbeat failed for {self.owner!r} with {exc!r}.")
 
-    async def close(self) -> None:
+    def drop_local(self) -> None:
+        """Drop a discarded copy's local connection without releasing the remote sandbox."""
+        loop = self._key[0]
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(self._schedule_release)
+
+    def _schedule_release(self) -> None:
+        cleanup = asyncio.create_task(self.release())
+        cleanup.add_done_callback(_report_cleanup)
+
+    async def release(self) -> None:
+        """Close the transport only after the last admission or sandbox has finished."""
+        self.users -= 1
+        if self.users:
+            return
+        # New admissions must never join a connection that is closing.
+        del _connections[self._key]
         task = self._heartbeat or self._timing
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -57,51 +97,22 @@ class _Connection:
 
 
 # gRPC channels belong to their event loop. Only that loop mutates a given entry.
-_connections: dict[tuple[asyncio.AbstractEventLoop, str], _Connection] = {}
+_connections: dict[_Key, _Connection] = {}
 
 
-async def _release(key: tuple[asyncio.AbstractEventLoop, str], sandbox: Sandbox | None) -> None:
-    connection = _connections[key]
-    try:
-        if sandbox is not None:
-            await sandbox.release()
-    finally:
-        connection.users -= 1
-        if connection.users == 0:
-            # New admissions must never join a connection that is closing.
-            del _connections[key]
-            await connection.close()
+def _report_cleanup(task: asyncio.Task[None]) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning(f"P3B connection cleanup failed with {error!r}.")
 
 
-@asynccontextmanager
-async def open_sandbox(spec: SandboxSpec, *, endpoint: str = DEFAULT_ENDPOINT) -> AsyncIterator[Sandbox]:
-    """
-    Create one sandbox and release it on context exit.
-
-    Overlapping calls to the same endpoint on one event loop share a client and
-    owner heartbeat. The SDK sets `metadata["owner_id"]` on a copy of the spec
-    and closes the connection after the last release or failed admission.
-    """
-    key = (asyncio.get_running_loop(), endpoint)
-    connection = _connections.get(key)
-    if connection is None:
-        connection = _connections[key] = _Connection(endpoint)
-    connection.users += 1
-    sandbox = None
-    try:
-        await connection.start()
-        request = replace(spec, metadata={**spec.metadata, "owner_id": connection.owner})
-        sandbox = await connection.client.create(request)
-        yield sandbox
-    finally:
-        # Repeated cancellation must neither interrupt cleanup nor hide a release failure.
-        cleanup = asyncio.create_task(_release(key, sandbox))
-        cancellation = None
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        cleanup.result()
-        if cancellation is not None:
-            raise cancellation
+async def _wait_for_cleanup(cleanup: asyncio.Task[None]) -> None:
+    """Defer caller cancellation until cleanup completes and surface any cleanup failure."""
+    cancellation = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    cleanup.result()
+    if cancellation is not None:
+        raise cancellation
