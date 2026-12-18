@@ -7,11 +7,16 @@ when present, or directly to the hosting node's gRPC plane when agentless.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable, Mapping, Sequence
-from types import TracebackType
+from dataclasses import replace
 from typing import Any
+from weakref import finalize
 
 import grpc
+from google.protobuf.message import DecodeError
+
 from p3b._pb import sandbox_pb2 as pb
 from p3b._pb import sandbox_pb2_grpc as pb_grpc
 from p3b.errors import (
@@ -24,6 +29,7 @@ from p3b.errors import (
     SandboxSessionLost,
     SandboxTransportError,
 )
+from p3b.session import _Connection, _wait_for_cleanup
 from p3b.types import (
     AgentEndpoint,
     Capabilities,
@@ -37,12 +43,14 @@ from p3b.types import (
     ProvisionStatus,
     QuotaReport,
     ResumeLevel,
-    SandboxHandle,
+    SandboxRef,
     SandboxSpec,
     SandboxStatus,
     SnapshotKind,
     SnapshotRef,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ENDPOINT = "unix:///run/sandboxd.sock"
 
@@ -75,10 +83,7 @@ def _open_channel(address: str) -> grpc.aio.Channel:
 
 
 def _extract_error_detail(err: grpc.aio.AioRpcError) -> pb.ErrorDetail | None:
-    try:
-        trailing = err.trailing_metadata()
-    except Exception:
-        return None
+    trailing = err.trailing_metadata()
     if not trailing:
         return None
     for key, value in trailing:
@@ -87,7 +92,7 @@ def _extract_error_detail(err: grpc.aio.AioRpcError) -> pb.ErrorDetail | None:
             try:
                 detail.ParseFromString(bytes(value))
                 return detail
-            except Exception:
+            except DecodeError:
                 return None
     return None
 
@@ -118,14 +123,14 @@ def _raise_rpc_error(err: grpc.aio.AioRpcError, *, sandbox_id: str = "") -> None
             state_error=detail.state_error if detail is not None else "",
         ) from err
     if wire_code in ("capacity_timeout", "cannot_admit"):
-        raise SandboxCapacityTimeout(message) from err
+        raise SandboxCapacityTimeout(message, retryable=wire_code == "capacity_timeout") from err
     if wire_code == "capability_unsupported":
         raise SandboxCapabilityError(message) from err
     if wire_code == "transport":
         raise SandboxTransportError(message) from err
 
     if code in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.FAILED_PRECONDITION):
-        raise SandboxCapacityTimeout(message) from err
+        raise SandboxCapacityTimeout(message, retryable=code == grpc.StatusCode.RESOURCE_EXHAUSTED) from err
     if code == grpc.StatusCode.UNIMPLEMENTED:
         raise SandboxCapabilityError(message) from err
     if code == grpc.StatusCode.NOT_FOUND:
@@ -139,32 +144,109 @@ def _exec_liveness(timeout_s: float | None) -> float | None:
     return None if timeout_s is None else timeout_s + EXEC_REPLY_GRACE_S
 
 
-class Sandbox:
-    """Live sandbox handle bound to a SandboxClient."""
+class SandboxHandle:
+    """Operate a sandbox with a process-local client and a transferable service reference."""
 
     def __init__(
         self,
         client: SandboxClient,
-        handle: SandboxHandle,
+        ref: SandboxRef,
         capabilities: Capabilities,
         agent: AgentEndpoint,
         *,
         warm_start: bool = False,
     ) -> None:
-        self._client = client
-        self.handle = handle
+        self._client: SandboxClient | None = client
+        self.ref = ref
         self.capabilities = capabilities
         self.agent = agent
         self.warm_start = warm_start
-        self._released = False
+        self._endpoint = ""
+        self._owner = ""
+        self._connection: _Connection | None = None
+        self._finalizer: finalize | None = None
+        self._termination: asyncio.Task[None] | None = None
+
+    @staticmethod
+    async def create(spec: SandboxSpec, *, endpoint: str = DEFAULT_ENDPOINT) -> SandboxHandle:
+        """
+        Allocate a sandbox with a shared client and owner heartbeat.
+
+        Pass the handle to a trusted consumer and call `terminate` after its last operation.
+        A deserialized copy connects on first use and renews the original lease.
+        """
+        connection = _Connection.acquire(endpoint, SandboxClient)
+        try:
+            await connection.start()
+            request = replace(spec, metadata={**spec.metadata, "owner_id": connection.owner})
+            sandbox = await connection.client.create(request)
+            sandbox._endpoint = endpoint
+            sandbox._owner = connection.owner
+            sandbox._bind(connection)
+            return sandbox
+        except BaseException:
+            await _wait_for_cleanup(asyncio.create_task(connection.release()))
+            raise
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Keep clients, event loops and cleanup tasks out of serialized handles."""
+        if not self._owner or self._termination is not None:
+            raise TypeError("Only live handles created by SandboxHandle.create can be transferred.")
+        return {
+            "ref": self.ref,
+            "agent": self.agent,
+            "capabilities": self.capabilities,
+            "warm_start": self.warm_start,
+            "_endpoint": self._endpoint,
+            "_owner": self._owner,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._client = None
+        self._connection = None
+        self._finalizer = None
+        self._termination = None
+
+    def _bind(self, connection: _Connection) -> None:
+        self._connection = connection
+        self._client = connection.client
+        self._finalizer = finalize(self, connection.drop_local)
+
+    async def _active_client(self) -> SandboxClient:
+        if self._termination is not None:
+            raise SandboxSessionLost("The sandbox has been terminated.", sandbox_id=self.sandbox_id)
+        if self._client is None:
+            self._bind(_Connection.acquire(self._endpoint, SandboxClient, self._owner))
+        if self._connection is not None:
+            await self._connection.start()
+        return self._client
+
+    async def terminate(self) -> None:
+        """Wait for a single release even when callers overlap or cancel."""
+        if self._termination is None:
+            self._termination = asyncio.create_task(self._terminate())
+        await _wait_for_cleanup(self._termination)
+
+    async def _terminate(self) -> None:
+        # An abort can reach a transferred handle before its first operation.
+        client = self._client or SandboxClient(self._endpoint)
+        try:
+            await client._release(self.ref)
+        finally:
+            if self._connection is not None:
+                self._finalizer.detach()
+                await self._connection.release()
+            elif self._client is None:
+                await client.close()
 
     @property
     def sandbox_id(self) -> str:
-        return self.handle.sandbox_id
+        return self.ref.sandbox_id
 
     @property
     def node_id(self) -> str:
-        return self.handle.node_id
+        return self.ref.node_id
 
     async def exec(
         self,
@@ -175,8 +257,9 @@ class Sandbox:
         timeout_s: float | None = None,
         silence_timeout_s: float | None = None,
     ) -> ExecResult:
-        return await self._client._exec(
-            self.handle,
+        client = await self._active_client()
+        return await client._exec(
+            self.ref,
             self.agent,
             command,
             cwd=cwd,
@@ -186,34 +269,28 @@ class Sandbox:
         )
 
     async def read_bytes(self, path: str) -> bytes:
-        return await self._client._read_bytes(self.handle, self.agent, path)
+        client = await self._active_client()
+        return await client._read_bytes(self.ref, self.agent, path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        await self._client._write_bytes(self.handle, self.agent, path, data)
+        client = await self._active_client()
+        await client._write_bytes(self.ref, self.agent, path, data)
 
     async def status(self) -> SandboxStatus:
-        return await self._client._status(self.handle)
+        client = await self._active_client()
+        return await client._status(self.ref)
 
     async def snapshot(self, kind: SnapshotKind = SnapshotKind.FILESYSTEM) -> SnapshotRef:
-        return await self._client._snapshot(self.handle, kind)
+        client = await self._active_client()
+        return await client._snapshot(self.ref, kind)
 
     async def pause(self, mode: PauseMode = PauseMode.HIBERNATE) -> None:
-        await self._client._pause(self.handle, mode)
+        client = await self._active_client()
+        await client._pause(self.ref, mode)
 
     async def resume(self) -> None:
-        await self._client._resume(self.handle)
-
-    async def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        await self._client._release(self.handle)
-
-    async def __aenter__(self) -> Sandbox:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        await self.release()
+        client = await self._active_client()
+        await client._resume(self.ref)
 
 
 def _default_agent_factory() -> Callable[[AgentEndpoint], Any]:
@@ -257,7 +334,7 @@ class SandboxClient:
             return stub
         return entry[1]
 
-    async def create(self, spec: SandboxSpec) -> Sandbox:
+    async def create(self, spec: SandboxSpec) -> SandboxHandle:
         req = pb.CreateRequest(spec=_spec_to_proto(spec), callback_target=self._callback_target)
         try:
             resp = await self._control_stub().Create(req)
@@ -265,7 +342,7 @@ class SandboxClient:
             _raise_rpc_error(err)
         return self._sandbox_from_proto(resp)
 
-    async def create_group(self, specs: Sequence[SandboxSpec]) -> list[Sandbox]:
+    async def create_group(self, specs: Sequence[SandboxSpec]) -> list[SandboxHandle]:
         req = pb.CreateGroupRequest(
             specs=[_spec_to_proto(s) for s in specs],
             callback_target=self._callback_target,
@@ -276,7 +353,7 @@ class SandboxClient:
             _raise_rpc_error(err)
         return [self._sandbox_from_proto(m) for m in resp.members]
 
-    async def restore(self, snapshot: SnapshotRef, spec: SandboxSpec | None = None) -> Sandbox:
+    async def restore(self, snapshot: SnapshotRef, spec: SandboxSpec | None = None) -> SandboxHandle:
         req = pb.RestoreRequest(
             snapshot=_snapshot_to_proto(snapshot),
             spec=_spec_to_proto(spec) if spec is not None else None,
@@ -440,33 +517,22 @@ class SandboxClient:
         if close_factory is not None:
             await close_factory()
 
-    async def __aenter__(self) -> SandboxClient:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        await self.close()
-
     # -- Internal helpers ------------------------------------------------------
 
-    async def _release(self, handle: SandboxHandle) -> None:
+    async def _release(self, handle: SandboxRef) -> None:
         try:
             await self._control_stub().Release(_handle_to_proto(handle), timeout=CALL_LIVENESS_S)
         except grpc.aio.AioRpcError as err:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
 
-    async def _status(self, handle: SandboxHandle) -> SandboxStatus:
+    async def _status(self, handle: SandboxRef) -> SandboxStatus:
         try:
             reply = await self._control_stub().Status(_handle_to_proto(handle), timeout=CALL_LIVENESS_S)
         except grpc.aio.AioRpcError as err:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
         return _status_from_proto(reply.status)
 
-    async def _pause(self, handle: SandboxHandle, mode: PauseMode) -> None:
+    async def _pause(self, handle: SandboxRef, mode: PauseMode) -> None:
         try:
             await self._control_stub().Pause(
                 pb.PauseRequest(handle=_handle_to_proto(handle), mode=_pause_mode_to_proto(mode)),
@@ -475,13 +541,13 @@ class SandboxClient:
         except grpc.aio.AioRpcError as err:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
 
-    async def _resume(self, handle: SandboxHandle) -> None:
+    async def _resume(self, handle: SandboxRef) -> None:
         try:
             await self._control_stub().Resume(_handle_to_proto(handle), timeout=CALL_LIVENESS_S)
         except grpc.aio.AioRpcError as err:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
 
-    async def _snapshot(self, handle: SandboxHandle, kind: SnapshotKind) -> SnapshotRef:
+    async def _snapshot(self, handle: SandboxRef, kind: SnapshotKind) -> SnapshotRef:
         try:
             ref = await self._control_stub().Snapshot(
                 pb.SnapshotRequest(handle=_handle_to_proto(handle), kind=_snapshot_kind_to_proto(kind)),
@@ -499,7 +565,7 @@ class SandboxClient:
 
     async def _exec(
         self,
-        handle: SandboxHandle,
+        handle: SandboxRef,
         agent: AgentEndpoint,
         command: str,
         *,
@@ -556,7 +622,7 @@ class SandboxClient:
             truncated=bool(resp.truncated),
         )
 
-    async def _read_bytes(self, handle: SandboxHandle, agent: AgentEndpoint, path: str) -> bytes:
+    async def _read_bytes(self, handle: SandboxRef, agent: AgentEndpoint, path: str) -> bytes:
         runner = self._agent_factory(agent)
         if runner is not None:
             import base64
@@ -576,7 +642,7 @@ class SandboxClient:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
         return bytes(resp.data)
 
-    async def _write_bytes(self, handle: SandboxHandle, agent: AgentEndpoint, path: str, data: bytes) -> None:
+    async def _write_bytes(self, handle: SandboxRef, agent: AgentEndpoint, path: str, data: bytes) -> None:
         runner = self._agent_factory(agent)
         if runner is not None:
             import base64
@@ -601,18 +667,18 @@ class SandboxClient:
         except grpc.aio.AioRpcError as err:
             _raise_rpc_error(err, sandbox_id=handle.sandbox_id)
 
-    async def _touch(self, agent: AgentEndpoint, handle: SandboxHandle) -> None:
+    async def _touch(self, agent: AgentEndpoint, handle: SandboxRef) -> None:
         if not agent.node_plane:
             return
         try:
             await self._node_stub(agent.node_plane).Touch(_handle_to_proto(handle), timeout=CALL_LIVENESS_S)
-        except Exception:
-            pass
+        except grpc.RpcError as error:
+            logger.debug(f"Could not report activity for sandbox {handle.sandbox_id!r}. Error {error!r}.")
 
-    def _sandbox_from_proto(self, resp: pb.CreateResponse) -> Sandbox:
-        return Sandbox(
+    def _sandbox_from_proto(self, resp: pb.CreateResponse) -> SandboxHandle:
+        return SandboxHandle(
             self,
-            SandboxHandle(
+            SandboxRef(
                 backend=resp.handle.backend,
                 sandbox_id=resp.handle.sandbox_id,
                 node_id=resp.handle.node_id,
@@ -710,7 +776,7 @@ def _status_from_proto(val: int) -> SandboxStatus:
     }.get(val, SandboxStatus.TERMINATED)
 
 
-def _handle_to_proto(handle: SandboxHandle) -> pb.SandboxHandle:
+def _handle_to_proto(handle: SandboxRef) -> pb.SandboxHandle:
     return pb.SandboxHandle(backend=handle.backend, sandbox_id=handle.sandbox_id, node_id=handle.node_id)
 
 

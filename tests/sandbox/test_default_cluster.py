@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from p3b import Resources, SandboxClient, SandboxSpec, Source
+from p3b import Resources, SandboxClient, SandboxHandle, SandboxSpec, Source
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PSRL_RUN_CLUSTER_INTEGRATION") != "1",
@@ -78,6 +78,10 @@ def rewrite(config: dict, *, node_addresses: dict[str, str], cgroup_suffix: str)
         node_addresses[node_id] = f"127.0.0.1:{port}"
         config["node_listen"] = f"127.0.0.1:{port}"
         config["node"]["cgroup_parent"] = f"psrl-test-{cgroup_suffix}-{node_id}"
+        # The command only exercises the control and node transports.
+        for backend in config["backends"]:
+            if backend["type"] == "docker":
+                backend["network_mode"] = "none"
     return config
 
 
@@ -89,7 +93,9 @@ async def test_the_shipped_example_deployment_places_and_executes(tmp_path: Path
         pytest.skip("no Docker socket")
     if shutil.which("go") is None and not os.environ.get("PSRL_SANDBOXD_BINARY"):
         pytest.skip("go is required to build sandboxd")
-    inspected = subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True, text=True)
+    inspected = await asyncio.to_thread(
+        subprocess.run, ["docker", "image", "inspect", IMAGE], capture_output=True, text=True, check=False
+    )
     if inspected.returncode != 0:
         pytest.skip(f"test image {IMAGE} is not present")
 
@@ -134,36 +140,39 @@ async def test_the_shipped_example_deployment_places_and_executes(tmp_path: Path
         for address in node_addresses.values():
             assert wait_for_port(int(address.rsplit(":", 1)[1])), address
 
-        async with SandboxClient(f"127.0.0.1:{control_port}") as client:
+        endpoint = f"127.0.0.1:{control_port}"
+        client = SandboxClient(endpoint)
+        try:
             deadline = time.monotonic() + 45
             report = await client.fleet()
             while len(report.nodes) < 2 and time.monotonic() < deadline:
                 await asyncio.sleep(1)
                 report = await client.fleet()
             assert len(report.nodes) == 2, report
+        finally:
+            await client.close()
 
-            sandboxes = await asyncio.gather(
-                *(
-                    client.create(
-                        SandboxSpec(
-                            source=Source.image(IMAGE),
-                            resources=Resources(memory_mb=256, cpu_count=1),
-                            resource_class="rollout",
-                            lifetime_s=120,
-                        )
-                    )
-                    for _ in range(4)
-                )
-            )
-            try:
-                assert {sandbox.node_id for sandbox in sandboxes} == set(node_addresses)
-                for sandbox in sandboxes:
-                    result = await sandbox.exec("echo cluster")
-                    assert result.exit_code == 0
-                    assert result.stdout.strip() == "cluster"
-            finally:
-                for sandbox in sandboxes:
-                    await sandbox.release()
+        spec = SandboxSpec(
+            source=Source.image(IMAGE),
+            resources=Resources(memory_mb=256, cpu_count=1),
+            resource_class="rollout",
+            lifetime_s=120,
+        )
+        results = await asyncio.gather(
+            *(SandboxHandle.create(spec, endpoint=endpoint) for _ in range(4)), return_exceptions=True
+        )
+        sandboxes = [handle for handle in results if isinstance(handle, SandboxHandle)]
+        try:
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            assert {sandbox.node_id for sandbox in sandboxes} == set(node_addresses), "Place work on both nodes."
+            for sandbox in sandboxes:
+                result = await sandbox.exec("echo cluster")
+                assert result.exit_code == 0, "Run the command successfully."
+                assert result.stdout.strip() == "cluster", "Capture the command output."
+        finally:
+            await asyncio.gather(*(sandbox.terminate() for sandbox in sandboxes))
     finally:
         for process in reversed(processes):
             process.terminate()
