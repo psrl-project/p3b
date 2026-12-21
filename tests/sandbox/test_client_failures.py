@@ -9,7 +9,7 @@ import socket
 import grpc
 import pytest
 import pytest_asyncio
-from p3b import SandboxClient, SandboxHandle, SandboxSpec, Source
+from p3b import Feature, SandboxClient, SandboxHandle, SandboxSpec, Source
 from p3b._pb import sandbox_pb2 as pb
 from p3b._pb import sandbox_pb2_grpc as pb_grpc
 from p3b.client import ERROR_TRAILER_KEY
@@ -168,6 +168,16 @@ async def test_another_event_loop_uses_and_terminates_the_same_sandbox(service):
     assert servicer.released == [pb.SandboxHandle(backend="docker", sandbox_id="sb-9", node_id="node-a")], (
         "The receiver must release the original sandbox."
     )
+
+
+async def test_guest_requests_both_mounts_and_kvm(service):
+    servicer, endpoint = service
+    spec = SandboxSpec(source=Source.image("guest"), required_features=frozenset({Feature.KVM, Feature.HOST_MOUNT}))
+    sandbox = await SandboxHandle.create(spec, endpoint=endpoint)
+    try:
+        assert set(servicer.created[0].required_features) == {pb.KVM, pb.HOST_MOUNT}, "Missing guest requirements."
+    finally:
+        await sandbox.terminate()
 
 
 async def test_explicit_client_retains_control_of_its_connection(service):

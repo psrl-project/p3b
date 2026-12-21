@@ -212,6 +212,10 @@ func newWarmPool(
 // for, and a smaller one would throttle it below what was charged. Both are silent.
 func (p *warmPool) matches(spec backend.Spec) bool {
 	template := p.cfg.Template
+	// Docker fixes device assignments when the container is created.
+	if requiresKVM(spec) || requiresKVM(template) {
+		return false
+	}
 	if spec.Source.Kind != "" && spec.Source.Kind != "image" {
 		return false
 	}
@@ -589,6 +593,9 @@ func (b *Backend) SetPoolBudget(budget backend.PoolBudget) {
 // the daemon. The only differences are its name -- which marks it as inventory -- and
 // that nothing is waiting for it.
 func (b *Backend) createPoolEntry(ctx context.Context, spec backend.Spec) (string, error) {
+	if requiresKVM(spec) {
+		return "", fmt.Errorf("KVM requires a dedicated sandbox")
+	}
 	if err := b.ensureImage(ctx, spec.Source.Reference); err != nil {
 		return "", err
 	}

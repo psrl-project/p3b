@@ -317,6 +317,7 @@ var featureValues = map[string]v1.Feature{
 	"egress_policy":        v1.Feature_EGRESS_POLICY,
 	"credential_injection": v1.Feature_CREDENTIAL_INJECTION,
 	"isolation_runtime":    v1.Feature_ISOLATION_RUNTIME,
+	"kvm":                  v1.Feature_KVM,
 }
 
 func FeatureName(f v1.Feature) string {
@@ -353,6 +354,8 @@ func FeatureName(f v1.Feature) string {
 		return "credential_injection"
 	case v1.Feature_ISOLATION_RUNTIME:
 		return "isolation_runtime"
+	case v1.Feature_KVM:
+		return "kvm"
 	default:
 		return ""
 	}

@@ -91,6 +91,34 @@ make run-node NODE_CONFIG=example_node_b.json
 make run CONFIG=example_control.json
 ```
 
+### Run a guest with QEMU or Android Emulator
+
+Use a dedicated Linux Docker node with KVM and a private container network.
+List the exact trusted runtime images in the Docker backend configuration.
+Pin the images by digest on shared deployments. Use identical lists on nodes
+in the same pool. Run the node preflight before serving traffic.
+
+```json
+{
+  "type": "docker",
+  "mode": "direct",
+  "kvm_images": ["psrl/osworld:local", "psrl/osworld2:local", "psrl/androidworld:local"]
+}
+```
+
+For split deployments, set `kvm_images` on the control plane's Docker
+backend and on eligible nodes. Configure `mount_allowlist` on both when
+requesting host mounts. The control plane checks the backend declaration
+before placement. Nodes enforce their own image and mount lists at create
+time. Only execution nodes need the device and files.
+
+Request `required_features=frozenset({Feature.KVM})` on the SDK
+`SandboxSpec`. Include `Feature.HOST_MOUNT` and configure `mount_allowlist`
+when the guest needs a read-only base disk. The runtime image starts its
+own hypervisor and keeps the guest writable layer inside the sandbox.
+Each matching request gets a fresh container with read and write access to
+the KVM device. The default device policy remains unchanged for other requests.
+
 ### Regenerate gRPC stubs
 
 Requires `protoc`, `protoc-gen-go`, `protoc-gen-go-grpc`, and Python `grpcio-tools`:

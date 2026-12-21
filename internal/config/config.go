@@ -120,6 +120,7 @@ type BackendConfig struct {
 	NetworkMode          string   `json:"network_mode"`
 	MaxCreateConcurrency int      `json:"max_create_concurrency"`
 	MountAllowlist       []string `json:"mount_allowlist"`
+	KVMImages            []string `json:"kvm_images"`
 
 	// OpenSandbox direct-mode parameters.
 	ExecdImage string `json:"execd_image"`

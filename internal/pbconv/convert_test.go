@@ -23,7 +23,7 @@ func TestSpecRoundTrip(t *testing.T) {
 		Metadata:            map[string]string{backend.OwnerMetadataKey: "worker-9"},
 		Workdir:             "/workspace/repo",
 		ExecMode:            "persistent",
-		RequiredFeatures:    []string{"freeze", "resume_anywhere"},
+		RequiredFeatures:    []string{"freeze", "resume_anywhere", "kvm"},
 		RequiredResume:      "full_state",
 		Backend:             "docker",
 		RequiredNodeLabel:   "pool=rl",

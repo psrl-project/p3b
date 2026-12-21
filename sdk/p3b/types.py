@@ -38,6 +38,7 @@ class Feature(str, Enum):
     EGRESS_POLICY = "egress_policy"
     CREDENTIAL_INJECTION = "credential_injection"
     ISOLATION_RUNTIME = "isolation_runtime"
+    KVM = "kvm"
 
 
 class ResumeLevel(str, Enum):

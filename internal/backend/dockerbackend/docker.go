@@ -24,8 +24,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,6 +113,9 @@ type Config struct {
 	// can reach -- including the daemon's own socket. So the node states which trees it
 	// is willing to share, and everything else is refused at create.
 	MountAllowlist []string
+
+	// KVMImages names the exact images allowed to request /dev/kvm.
+	KVMImages []string
 }
 
 // Backend is the Docker runtime for one node.
@@ -159,6 +164,16 @@ func New(cfg Config, mode backend.SchedulingMode) (*Backend, error) {
 	}
 	if !mode.Valid() {
 		return nil, fmt.Errorf("docker backend scheduling mode %q is not direct or provider", mode)
+	}
+	if len(cfg.KVMImages) > 0 {
+		if cfg.NetworkMode == "host" || strings.HasPrefix(cfg.NetworkMode, "container:") {
+			return nil, fmt.Errorf("KVM guests require a private container network namespace")
+		}
+		for _, image := range cfg.KVMImages {
+			if image == "" || image != strings.TrimSpace(image) {
+				return nil, fmt.Errorf("invalid KVM image reference %q", image)
+			}
+		}
 	}
 	if cfg.MaxCreateConcurrency < 0 {
 		return nil, fmt.Errorf(
@@ -220,6 +235,9 @@ func (b *Backend) Capabilities() backend.Capabilities {
 	if len(b.cfg.MountAllowlist) > 0 {
 		features = append(features, "host_mount")
 	}
+	if len(b.cfg.KVMImages) > 0 {
+		features = append(features, "kvm")
+	}
 	if b.cfg.Runtime != "" {
 		features = append(features, "isolation_runtime")
 	}
@@ -258,6 +276,9 @@ func (b *Backend) RegisterBinding(context.Context, string, string) error { retur
 func (b *Backend) Create(ctx context.Context, nodeID string, spec backend.Spec, callback string) (backend.Created, error) {
 	if spec.Source.Kind != "" && spec.Source.Kind != "image" {
 		return backend.Created{}, fmt.Errorf("docker runs an image, so source kind %q cannot be served", spec.Source.Kind)
+	}
+	if requiresKVM(spec) && !slices.Contains(b.cfg.KVMImages, spec.Source.Reference) {
+		return backend.Created{}, fmt.Errorf("image %q is not allowed to use KVM on this node", spec.Source.Reference)
 	}
 	// Try the warm pool first. A cache hit skips image pull, container creation,
 	// and the start call — the three steps whose latency scales with concurrency.
@@ -379,6 +400,10 @@ func (b *Backend) acquireCreateSlot(ctx context.Context) (func(), error) {
 	}
 }
 
+func requiresKVM(spec backend.Spec) bool {
+	return slices.Contains(spec.RequiredFeatures, "kvm")
+}
+
 func (b *Backend) createBody(spec backend.Spec, nodeID string, binds []string) map[string]any {
 	env := make([]string, 0, len(spec.Env))
 	for key, value := range spec.Env {
@@ -435,6 +460,13 @@ func (b *Backend) createBody(spec backend.Spec, nodeID string, binds []string) m
 	}
 	if len(binds) > 0 {
 		hostConfig["Binds"] = binds
+	}
+	if requiresKVM(spec) {
+		hostConfig["Devices"] = []map[string]string{{
+			"PathOnHost":        "/dev/kvm",
+			"PathInContainer":   "/dev/kvm",
+			"CgroupPermissions": "rw",
+		}}
 	}
 	if len(spec.AssignedGPUs) > 0 {
 		hostConfig["DeviceRequests"] = []map[string]any{{
@@ -1284,6 +1316,15 @@ func (b *Backend) WarmPool() WarmPoolReport {
 // are declared as capabilities, and a capability the node cannot honour is
 // worse than one it never claimed.
 func (b *Backend) Preflight(ctx context.Context) error {
+	if len(b.cfg.KVMImages) > 0 {
+		device, err := os.Stat("/dev/kvm")
+		if err != nil {
+			return fmt.Errorf("KVM preflight: %w", err)
+		}
+		if device.Mode()&os.ModeCharDevice == 0 {
+			return fmt.Errorf("KVM preflight: /dev/kvm is not a character device")
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.RequestTimeout)
 	defer cancel()
 	var version struct {

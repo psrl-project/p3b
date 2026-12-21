@@ -84,6 +84,7 @@ func buildBackends(cfg config.Config, log *slog.Logger, check bool) ([]backend.B
 				NetworkMode:          declared.NetworkMode,
 				MaxCreateConcurrency: declared.MaxCreateConcurrency,
 				MountAllowlist:       declared.MountAllowlist,
+				KVMImages:            declared.KVMImages,
 				CgroupParent:         cfg.Node.CgroupParent,
 				WarmPool: dockerbackend.WarmPoolConfig{
 					Template:       config.WarmPoolTemplate(declared.WarmPool),

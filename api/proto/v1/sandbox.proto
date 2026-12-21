@@ -152,6 +152,8 @@ enum Feature {
   EGRESS_POLICY = 14;
   CREDENTIAL_INJECTION = 15;
   ISOLATION_RUNTIME = 16;
+  // Expose the node's KVM device for a guest hypervisor inside the sandbox.
+  KVM = 17;
 }
 
 enum ResumeLevel {
